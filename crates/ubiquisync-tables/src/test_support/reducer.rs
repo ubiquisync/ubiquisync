@@ -15,11 +15,12 @@ use crate::schema::{ColumnSchema, TableSchema};
 use crate::watch::{ChangeEvent, DeleteEvent, UpsertEvent};
 use ubiquisync_core::event::event_bus;
 use ubiquisync_core::hlc::Timestamp;
-use ubiquisync_core::ids::ContainerId;
+use ubiquisync_core::ids::{ContainerId, LogId, PeerId};
+use ubiquisync_core::log::{ChainHash, EntryId};
 use ubiquisync_sql::db::{Db, DbValue};
 // The reducer's three-phase contract is a trait; bring its methods into scope
 // without shadowing the concrete `Reducer` struct above.
-use ubiquisync_sql::reducer::Reducer as _;
+use ubiquisync_sql::reducer::{EntryContext, Reducer as _};
 use ubiquisync_sql::util::quote_ident;
 
 const PREFIX: &str = "app";
@@ -756,19 +757,37 @@ async fn view_row(db: &dyn Db, view: &str, cols: &[&str], k: i64) -> Option<Vec<
 /// Run one op end to end: `prepare` (schema reconcile, outside the batch),
 /// `apply` (emit statements), `commit`, then `post_apply` (build the event).
 async fn apply(reducer: &mut Reducer, db: &dyn Db, raw_ts: u64, op: &Op) -> Option<ChangeEvent> {
-    let ts = Timestamp::try_from(raw_ts).unwrap();
-    let read_state = reducer.prepare(db, op).await.expect("prepare");
+    let entry = entry_ctx(raw_ts);
+    let read_state = reducer.prepare(db, &entry, op).await.expect("prepare");
     let mut batch = db.new_batch();
     let state = reducer
-        .apply(batch.as_mut(), ts, op, read_state)
+        .apply(batch.as_mut(), &entry, op, read_state)
         .expect("apply");
     let result = batch.commit().await.expect("commit");
     reducer.do_post_apply(state, &result).expect("post_apply")
 }
 
+/// A placeholder entry context: the tables reducer only reads the timestamp.
+fn entry_ctx(raw_ts: u64) -> EntryContext<'static> {
+    EntryContext::new(
+        EntryId {
+            log: LogId {
+                peer_id: PeerId([0; 32]),
+                container_id: ContainerId([0; 16]),
+            },
+            head: ChainHash {
+                hash: [0; 32],
+                size: 1,
+            },
+        },
+        Timestamp::try_from(raw_ts).unwrap(),
+        None,
+    )
+}
+
 /// Assert an op is rejected by validation in `prepare`, before any batch runs.
 async fn expect_rejected(reducer: &mut Reducer, db: &dyn Db, op: &Op) {
-    let result = reducer.prepare(db, op).await;
+    let result = reducer.prepare(db, &entry_ctx(1), op).await;
     assert!(
         result.is_err(),
         "expected op to be rejected, got {0:?}",

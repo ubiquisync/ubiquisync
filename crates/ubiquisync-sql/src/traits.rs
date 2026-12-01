@@ -1,7 +1,7 @@
 use thiserror::Error;
 use ubiquisync_core::{
     crypto::SigningError,
-    log::{SegmentCipherError, segment::SegmentEncodeError},
+    log::{EntryId, SegmentCipherError, segment::SegmentEncodeError},
     uuid::Uuid,
 };
 
@@ -19,7 +19,8 @@ pub trait SqlQueryStore: Sync + Send {
 
 #[async_trait::async_trait]
 pub trait Exec<Op>: Sync + Send {
-    async fn exec(&self, server_user_id: Option<Uuid>, op: Op) -> Result<(), ExecError>;
+    /// Apply a local write, returning the id of the log entry minted for it.
+    async fn exec(&self, server_user_id: Option<Uuid>, op: Op) -> Result<EntryId, ExecError>;
 }
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;

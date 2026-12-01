@@ -20,7 +20,6 @@ use test_case::test_case;
 use ubiquisync_core::{
     crypto::{NullCipherKeyResolver, credentials::software::SoftwareCredentials},
     event::event_bus,
-    hlc::Timestamp,
     ids::{AppId, ContainerId, LogId, PeerId},
     log::{ChainHash, LogHashContext, segment::SegmentReader},
     pack::StdFsRemoteProvider,
@@ -29,7 +28,7 @@ use ubiquisync_sql::{
     Exec, SqlQueryStore,
     db::{Db, DbBatch, DbStatementResult, DbValue},
     op::OpCodec,
-    reducer::{ApplyError, PrepareError, Reducer as SqlReducer},
+    reducer::{ApplyError, EntryContext, PrepareError, Reducer as SqlReducer},
     replica::{
         CommitRetryConfig, PackSyncConfig, Replica, ReplicaConfig, ReplicaDeps,
         p2p::{BranchChange, FetchPage, MAX_FETCH_BYTES, P2pError, P2pHandler},
@@ -1070,22 +1069,27 @@ impl SqlReducer for FlakyReducer {
         self.inner.codec()
     }
 
-    async fn prepare(&self, db: &dyn Db, op: &Op) -> Result<Self::ReadState, PrepareError> {
+    async fn prepare(
+        &self,
+        db: &dyn Db,
+        entry: &EntryContext<'_>,
+        op: &Op,
+    ) -> Result<Self::ReadState, PrepareError> {
         self.faults.attempts.fetch_add(1, Ordering::Relaxed);
         if let Some(Failure::Prepare) = self.faults.failure() {
             return Err(PrepareError::Internal("injected prepare failure".into()));
         }
-        self.inner.prepare(db, op).await
+        self.inner.prepare(db, entry, op).await
     }
 
     fn apply(
         &self,
         batch: &mut dyn DbBatch,
-        timestamp: Timestamp,
+        entry: &EntryContext<'_>,
         op: &Op,
         read: Self::ReadState,
     ) -> Result<Self::ApplyState, ApplyError> {
-        let apply_state = self.inner.apply(batch, timestamp, op, read)?;
+        let apply_state = self.inner.apply(batch, entry, op, read)?;
         if let Some(Failure::DbWrite) = self.faults.failure() {
             batch.add_statement(r#"INSERT INTO "no_such_table" VALUES (1)"#, &[]);
         }

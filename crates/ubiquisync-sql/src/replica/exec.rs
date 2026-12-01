@@ -2,7 +2,8 @@ use sea_query::{Expr, ExprTrait, Query};
 use ubiquisync_core::{
     ids::LogId,
     log::{
-        EntryBody, LogHashContext, OpEntry, PlaintextLogEntry, segment::encode_segment_plaintext,
+        EntryBody, EntryId, LogHashContext, OpEntry, PlaintextLogEntry,
+        segment::encode_segment_plaintext,
     },
     uuid::Uuid,
 };
@@ -10,7 +11,7 @@ use ubiquisync_core::{
 use crate::{
     Exec, ExecError,
     db::sea_query::{insert_cols_batch, update_cols_batch},
-    reducer::Reducer,
+    reducer::{EntryContext, Reducer},
     replica::{
         Replica,
         branches::{BranchInfo, LogKey},
@@ -22,7 +23,7 @@ use crate::{
 impl<R: Reducer> Exec<R::Op> for Replica<R> {
     /// Apply a local write, minting a fresh log entry for it.
     #[tracing::instrument(skip_all)]
-    async fn exec(&self, server_user_id: Option<Uuid>, op: R::Op) -> Result<(), ExecError> {
+    async fn exec(&self, server_user_id: Option<Uuid>, op: R::Op) -> Result<EntryId, ExecError> {
         let inner = self.inner.as_ref();
         let (container_id, op_bytes) = inner.reducer.codec().encode(&op)?;
         // per-log lock: only one task touches a log (all of its branches) at a time
@@ -113,7 +114,18 @@ impl<R: Reducer> Exec<R::Op> for Replica<R> {
             Query::insert().into_table(segments::Table),
         )?;
 
+        let entry_id = EntryId {
+            log: log_id,
+            head: next_chain_head,
+        };
+
         if commit_err.is_none() {
+            let entry_ctx = EntryContext::new(
+                entry_id,
+                timestamp,
+                server_user_id.as_ref().map(|id| id.as_slice()),
+            );
+
             // TODO does prepare indicate stall conditions?
             // somewhere in here maybe prepare, for ctl ops
             // we need to enrich them with observe & key wrap ops when needed
@@ -121,7 +133,7 @@ impl<R: Reducer> Exec<R::Op> for Replica<R> {
             // log from another peer
             let read_state = inner
                 .reducer
-                .prepare(inner.db.as_ref(), &op)
+                .prepare(inner.db.as_ref(), &entry_ctx, &op)
                 .await
                 .map_err(|e| ExecError::Reducer(Box::new(e)))?;
 
@@ -147,7 +159,7 @@ impl<R: Reducer> Exec<R::Op> for Replica<R> {
 
             let apply_state = inner
                 .reducer
-                .apply(batch.as_mut(), timestamp, &op, read_state)
+                .apply(batch.as_mut(), &entry_ctx, &op, read_state)
                 .map_err(|e| ExecError::Reducer(Box::new(e)))?;
 
             let batch_result = batch.commit().await?;
@@ -178,6 +190,6 @@ impl<R: Reducer> Exec<R::Op> for Replica<R> {
             // TODO should we return any kind of pending status to the caller? maybe not and this would be more of an alerting watch channel that could propogate to UI sync status or something
         }
 
-        Ok(())
+        Ok(entry_id)
     }
 }

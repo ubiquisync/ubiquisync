@@ -24,7 +24,7 @@ use tokio::sync::{OwnedRwLockReadGuard, RwLock};
 use ubiquisync_core::event::{EventBusPublisher, Publisher};
 use ubiquisync_core::ids::ContainerId;
 use ubiquisync_sql::db::DbError;
-use ubiquisync_sql::reducer::{ApplyError, PrepareError};
+use ubiquisync_sql::reducer::{ApplyError, EntryContext, PrepareError};
 use ubiquisync_sql::{
     db::{Db, DbBatch, DbStatementResult, StmtId},
     op::OpCodec,
@@ -99,7 +99,12 @@ impl ubiquisync_sql::reducer::Reducer for Reducer {
         &self.codec
     }
 
-    async fn prepare(&self, db: &dyn Db, op: &Op) -> Result<Self::ReadState, PrepareError> {
+    async fn prepare(
+        &self,
+        db: &dyn Db,
+        _entry: &EntryContext<'_>,
+        op: &Op,
+    ) -> Result<Self::ReadState, PrepareError> {
         // Reject malformed ops before touching the schema or building any SQL.
         let table_rguard = match op {
             Op::Upsert(upsert) => {
@@ -121,10 +126,11 @@ impl ubiquisync_sql::reducer::Reducer for Reducer {
     fn apply(
         &self,
         batch: &mut dyn DbBatch,
-        timestamp: ubiquisync_core::hlc::Timestamp,
+        entry: &EntryContext<'_>,
         op: &Op,
         read_state: Self::ReadState,
     ) -> Result<ApplyState, ApplyError> {
+        let timestamp = entry.timestamp;
         Ok(match op {
             Op::Upsert(upsert) => {
                 self.apply_upsert(batch, timestamp, upsert, read_state.table_rguard)
