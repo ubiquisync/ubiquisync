@@ -20,16 +20,15 @@ use test_case::test_case;
 use ubiquisync_core::{
     crypto::{NullCipherKeyResolver, credentials::software::SoftwareCredentials},
     event::event_bus,
-    hlc::Timestamp,
     ids::{AppId, ContainerId, LogId, PeerId},
-    log::{ChainHash, LogHashContext, segment::SegmentReader},
+    log::{ChainHash, EntryId, LogHashContext, segment::SegmentReader},
     pack::StdFsRemoteProvider,
 };
 use ubiquisync_sql::{
     Exec, SqlQueryStore,
     db::{Db, DbBatch, DbStatementResult, DbValue},
     op::OpCodec,
-    reducer::{ApplyError, PrepareError, Reducer as SqlReducer},
+    reducer::{ApplyError, EntryContext, PrepareError, Reducer as SqlReducer},
     replica::{
         CommitRetryConfig, PackSyncConfig, Replica, ReplicaConfig, ReplicaDeps,
         p2p::{BranchChange, FetchPage, MAX_FETCH_BYTES, P2pError, P2pHandler},
@@ -86,6 +85,41 @@ async fn stalled_commits_catch_up(failure: Failure, retry_delay: Duration, resta
         reader.faults.fail(None);
     }
     wait_until_committed(&reader_replica, &writer_replica).await;
+
+    writer_replica.shutdown().await;
+    reader_replica.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A reducer keys its state by entry id, so the replica that wrote an entry and a replica
+/// that synced it have to hand their reducers the same id and attested user id for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn synced_entries_keep_their_entry_ids() {
+    let root = temp_root("entry-ids");
+    let (writer, reader) = (Peer::new(&root, 1, TICK), Peer::new(&root, 2, TICK));
+    let writer_replica = writer.open_attached().await;
+    let reader_replica = reader.open_attached().await;
+
+    let user_ids = [None, Some([5u8; 16]), None];
+    let mut written = Vec::new();
+    for (key, user_id) in user_ids.into_iter().enumerate() {
+        let id = writer_replica
+            .exec(user_id, upsert(key as i64))
+            .await
+            .unwrap();
+        written.push((id, user_id.map(|id| id.to_vec())));
+    }
+    wait_until_synced(&reader_replica, &writer_replica).await;
+    wait_until_committed(&reader_replica, &writer_replica).await;
+
+    // exec returns the ids its reducer was given: one per entry, in the writer's own log
+    let log = written[0].0.log;
+    assert_eq!(log.container_id, CONTAINER_ID);
+    for (i, (id, _)) in written.iter().enumerate() {
+        assert_eq!((id.log, id.head.size), (log, i as u64 + 1));
+    }
+    assert_eq!(writer.faults.applied(), written);
+    assert_eq!(reader.faults.applied(), written);
 
     writer_replica.shutdown().await;
     reader_replica.shutdown().await;
@@ -955,6 +989,7 @@ enum Failure {
 struct Faults {
     failure: Mutex<Option<Failure>>,
     attempts: AtomicU64,
+    applied: Mutex<Vec<(EntryId, Option<Vec<u8>>)>>,
 }
 
 impl Faults {
@@ -969,6 +1004,11 @@ impl Faults {
     /// How many times an entry's commit was tried.
     fn attempts(&self) -> u64 {
         self.attempts.load(Ordering::Relaxed)
+    }
+
+    /// The id and attested user id of every entry handed to `apply`, in order.
+    fn applied(&self) -> Vec<(EntryId, Option<Vec<u8>>)> {
+        self.applied.lock().unwrap().clone()
     }
 }
 
@@ -1070,22 +1110,32 @@ impl SqlReducer for FlakyReducer {
         self.inner.codec()
     }
 
-    async fn prepare(&self, db: &dyn Db, op: &Op) -> Result<Self::ReadState, PrepareError> {
+    async fn prepare(
+        &self,
+        db: &dyn Db,
+        entry: &EntryContext<'_>,
+        op: &Op,
+    ) -> Result<Self::ReadState, PrepareError> {
         self.faults.attempts.fetch_add(1, Ordering::Relaxed);
         if let Some(Failure::Prepare) = self.faults.failure() {
             return Err(PrepareError::Internal("injected prepare failure".into()));
         }
-        self.inner.prepare(db, op).await
+        self.inner.prepare(db, entry, op).await
     }
 
     fn apply(
         &self,
         batch: &mut dyn DbBatch,
-        timestamp: Timestamp,
+        entry: &EntryContext<'_>,
         op: &Op,
         read: Self::ReadState,
     ) -> Result<Self::ApplyState, ApplyError> {
-        let apply_state = self.inner.apply(batch, timestamp, op, read)?;
+        let apply_state = self.inner.apply(batch, entry, op, read)?;
+        self.faults
+            .applied
+            .lock()
+            .unwrap()
+            .push((entry.id, entry.server_attested_user_id.map(<[u8]>::to_vec)));
         if let Some(Failure::DbWrite) = self.faults.failure() {
             batch.add_statement(r#"INSERT INTO "no_such_table" VALUES (1)"#, &[]);
         }

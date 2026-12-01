@@ -5,7 +5,7 @@ use thiserror::Error;
 use ubiquisync_core::{
     crypto::CipherKeyResolveError,
     hlc::WallTime,
-    log::{ChainHashError, LogEntry, SegmentCipherError, segment::DecodedSegment},
+    log::{ChainHashError, EntryId, LogEntry, SegmentCipherError, segment::DecodedSegment},
 };
 
 use crate::{
@@ -13,7 +13,7 @@ use crate::{
         DbError,
         sea_query::{update_cols, update_cols_batch},
     },
-    reducer::{PrepareError, RebuildScope, Reducer},
+    reducer::{EntryContext, PrepareError, RebuildScope, Reducer},
     replica::{
         HlcError, ReplicaInner,
         branches::{BranchInfo, LogKey},
@@ -181,9 +181,28 @@ impl<R: Reducer> ReplicaInner<R> {
                                 }
                             };
 
-                            match self.reducer.prepare(self.db.as_ref(), &op).await {
+                            let user_id: &[u8] = op_entry.server_attested_user_id.borrow();
+                            let entry_ctx = EntryContext::new(
+                                EntryId {
+                                    log: log_id,
+                                    head: meta.chain_hash,
+                                },
+                                ts,
+                                (!user_id.is_empty()).then_some(user_id),
+                            );
+
+                            match self
+                                .reducer
+                                .prepare(self.db.as_ref(), &entry_ctx, &op)
+                                .await
+                            {
                                 Ok(read_state) => Some(
-                                    match self.reducer.apply(batch.as_mut(), ts, &op, read_state) {
+                                    match self.reducer.apply(
+                                        batch.as_mut(),
+                                        &entry_ctx,
+                                        &op,
+                                        read_state,
+                                    ) {
                                         Ok(apply_state) => apply_state,
                                         _ => {
                                             return Ok(self

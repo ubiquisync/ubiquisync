@@ -2,15 +2,45 @@
 //! each of its ops into the backend writes that materialize it.
 
 use thiserror::Error;
-use ubiquisync_core::{
-    hlc::Timestamp,
-    ids::LogId,
-};
+use ubiquisync_core::{hlc::Timestamp, ids::LogId, log::EntryId};
 
 use crate::{
     db::{Db, DbBatch, DbError, DbStatementResult},
     op::OpCodec,
 };
+
+/// What the replica knows about the log entry carrying an op, besides the op
+/// itself. Passed to [`Reducer::prepare`] and [`Reducer::apply`].
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct EntryContext<'a> {
+    /// The entry's globally unique id — what a reducer builds unique keys from.
+    pub id: EntryId,
+    /// The entry's HLC timestamp.
+    pub timestamp: Timestamp,
+    /// The raw bytes of the entry's server-attested user id field, `None` when
+    /// the field is empty (always the case in device mode).
+    ///
+    /// The replica does not verify these bytes: they are whatever the log's
+    /// author wrote and signed, of any length. Whether a server really vouched
+    /// for them depends on whether the author is a trusted server, which the
+    /// reducer must establish itself before using this for authorization.
+    pub server_attested_user_id: Option<&'a [u8]>,
+}
+
+impl<'a> EntryContext<'a> {
+    pub fn new(
+        id: EntryId,
+        timestamp: Timestamp,
+        server_attested_user_id: Option<&'a [u8]>,
+    ) -> Self {
+        Self {
+            id,
+            timestamp,
+            server_attested_user_id,
+        }
+    }
+}
 
 /// Translates a single op into the SQL writes that materialize it, in three
 /// phases so the work maps onto every backend — including ones with no
@@ -42,17 +72,21 @@ pub trait Reducer: Send + Sync + 'static {
     /// [`ReadState`](Reducer::ReadState). Runs outside the batch — DDL is
     /// additive and safe to commit on its own, and hoisting reads here is what
     /// keeps `apply` pure.
-    async fn prepare(&self, db: &dyn Db, op: &Self::Op) -> Result<Self::ReadState, PrepareError>;
+    async fn prepare(
+        &self,
+        db: &dyn Db,
+        entry: &EntryContext<'_>,
+        op: &Self::Op,
+    ) -> Result<Self::ReadState, PrepareError>;
 
-    /// Emit the statements that materialize `op` at `timestamp` into `batch`,
-    /// using only `op`, the cached schema, and `read`. Read-free, so it stays
+    /// Emit the statements that materialize `op` at `entry.timestamp` into
+    /// `batch`, using only `entry`, `op`, the cached schema, and `read`. Read-free, so it stays
     /// expressible as a declarative batch. The returned
     /// [`ApplyState`](Reducer::ApplyState) is provisional until `batch` commits.
     fn apply(
         &self,
         batch: &mut dyn DbBatch,
-        timestamp: Timestamp,
-        // TODO server_attested_user_id: Option<Uuid>,
+        entry: &EntryContext<'_>,
         op: &Self::Op,
         read: Self::ReadState,
     ) -> Result<Self::ApplyState, ApplyError>;

@@ -11,12 +11,24 @@ use crate::{
     },
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "proptest", derive(test_strategy::Arbitrary))]
 pub struct ChainHash {
     pub hash: Hash256,
     #[cfg_attr(feature = "proptest", strategy(0u64..1<<24))]
     pub size: u64,
+}
+
+/// Globally unique identity of one log entry: the log it is in plus the chain
+/// head *after* it was appended.
+///
+/// `head.size` is the entry's index + 1 (so size 0 never names an entry), and
+/// `head.hash` tells apart entries at the same position on different forks of
+/// the log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct EntryId {
+    pub log: LogId,
+    pub head: ChainHash,
 }
 
 #[derive(Error, Debug, Clone)]

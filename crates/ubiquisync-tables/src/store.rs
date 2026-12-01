@@ -2,6 +2,7 @@ use ubiquisync_core::{
     crypto::credentials::Credentials,
     event::{EventBus, Subscribe, event_bus},
     ids::{AppId, ContainerId},
+    log::EntryId,
     uuid::Uuid,
 };
 use ubiquisync_sql::{
@@ -58,7 +59,7 @@ impl StoreImpl {
 
 #[async_trait::async_trait]
 impl Exec<Op> for StoreImpl {
-    async fn exec(&self, server_user_id: Option<Uuid>, op: Op) -> Result<(), ExecError> {
+    async fn exec(&self, server_user_id: Option<Uuid>, op: Op) -> Result<EntryId, ExecError> {
         self.replica.exec(server_user_id, op).await
     }
 }
