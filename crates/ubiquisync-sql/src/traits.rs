@@ -20,6 +20,10 @@ pub trait SqlQueryStore: Sync + Send {
 #[async_trait::async_trait]
 pub trait Exec<Op>: Sync + Send {
     /// Apply a local write, returning the id of the log entry minted for it.
+    ///
+    /// `Ok` means the entry was appended to the log, not that the reducer has
+    /// applied it: when the log's commit is stalled, the entry is stored and
+    /// only applied once the stall clears.
     async fn exec(&self, server_user_id: Option<Uuid>, op: Op) -> Result<EntryId, ExecError>;
 }
 

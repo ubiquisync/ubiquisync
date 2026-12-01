@@ -18,8 +18,13 @@ pub struct EntryContext<'a> {
     pub id: EntryId,
     /// The entry's HLC timestamp.
     pub timestamp: Timestamp,
-    /// The raw user id the server vouched for, `None` when the entry carries
-    /// none (always the case in device mode).
+    /// The raw bytes of the entry's server-attested user id field, `None` when
+    /// the field is empty (always the case in device mode).
+    ///
+    /// The replica does not verify these bytes: they are whatever the log's
+    /// author wrote and signed, of any length. Whether a server really vouched
+    /// for them depends on whether the author is a trusted server, which the
+    /// reducer must establish itself before using this for authorization.
     pub server_attested_user_id: Option<&'a [u8]>,
 }
 
