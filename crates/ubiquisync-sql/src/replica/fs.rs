@@ -35,6 +35,10 @@ use crate::{
 };
 
 impl<R: Reducer> Replica<R> {
+    /// Attaches a remote and returns its id. The remote is remembered and attached again
+    /// under the same id each time the replica is opened, so call this once per remote and
+    /// keep the id: calling it again for the same remote attaches it a second time, and
+    /// there is not yet a way to list attached remotes.
     pub async fn add_remote(
         &self,
         provider: &str,
@@ -53,8 +57,9 @@ impl<R: Reducer> Replica<R> {
         Ok(id)
     }
 
-    /// The blob store of an attached remote, by the id `add_remote` returned. `None` if no
-    /// such remote is attached.
+    /// The blob store of an attached remote, by the id [`add_remote`](Self::add_remote)
+    /// returned, which stays the same when the replica is reopened. `None` if no such
+    /// remote is attached.
     pub async fn blob_store(&self, remote_id: i64) -> Option<BlobStore> {
         let remotes_guard = self.inner.pack_remotes.lock().await;
         let store = remotes_guard.get(&remote_id)?;

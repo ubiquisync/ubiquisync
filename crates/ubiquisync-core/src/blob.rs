@@ -65,8 +65,9 @@ pub enum BlobError {
     Remote(#[from] FileRemoteError),
     #[error("blob contents don't match its id")]
     HashMismatch,
+    /// The remote may now hold other contents under this id; see [`BlobStore::put`].
     #[error("the source file changed while it was being uploaded")]
-    SourceChanged,
+    SourceChanged(BlobId),
     #[error("io error: {0}")]
     Io(#[from] io::Error),
 }
@@ -82,7 +83,13 @@ impl BlobStore {
     /// [`delete`](Self::delete) it first.
     ///
     /// `src` must not change during the call. A change in its size or modified time is
-    /// caught: the upload is deleted and the call fails with [`BlobError::SourceChanged`].
+    /// caught and fails the call with [`BlobError::SourceChanged`], carrying the id that
+    /// was hashed. What was uploaded under that id may then be wrong. It is left in place,
+    /// because another device may have uploaded the right contents under the same id in
+    /// the meantime; a wrong upload can never pass [`fetch`](Self::fetch).
+    ///
+    /// Dropping the returned future does not stop an upload that has started: a remote may
+    /// finish it in the background, and the check above is then skipped.
     pub async fn put(&self, src: &Path) -> Result<BlobId, BlobError> {
         let before = file_stamp(src)?;
         let id = BlobId::of_file(src).await?;
@@ -96,8 +103,7 @@ impl BlobStore {
         self.remote.put_blob(&name, src).await?;
         if file_stamp(src)? != before {
             // what was uploaded may not be what was hashed
-            self.remote.delete_blob(&name).await?;
-            return Err(BlobError::SourceChanged);
+            return Err(BlobError::SourceChanged(id));
         }
         Ok(id)
     }
@@ -105,6 +111,10 @@ impl BlobStore {
     /// Download to `dst`, verifying the contents match `id`. `Ok(false)` if the remote
     /// does not have it. `dst` appears complete and verified or not at all. Missing parent
     /// directories of `dst` are created.
+    ///
+    /// While it runs, the download sits beside `dst` under `dst`'s name with `.temp-…`
+    /// added. Dropping the returned future can leave such a file behind, so anything that
+    /// walks the folder (a cache evictor) should expect and may delete them.
     pub async fn fetch(&self, id: &BlobId, dst: &Path) -> Result<bool, BlobError> {
         if let Some(dir) = dst.parent() {
             fs::create_dir_all(dir)?;
@@ -136,6 +146,10 @@ impl BlobStore {
     }
 
     /// Deleting a blob the remote does not have is not an error.
+    ///
+    /// An id names contents, not an upload: the same file put twice, here or on another
+    /// device, is one blob. Only delete once nothing refers to the id any more; counting
+    /// references is the caller's job.
     pub async fn delete(&self, id: &BlobId) -> Result<(), BlobError> {
         self.remote.delete_blob(&blob_name(id)).await?;
         Ok(())
@@ -164,6 +178,7 @@ fn hash_file(path: &Path) -> io::Result<BlobId> {
 
 /// The name of a blob in the remote: its hash as 64 lowercase hex characters, `-`, and its
 /// size in decimal. This is where naming will change when blob encryption is added.
+/// [`BlobRemote`] tells implementers what names to expect; keep the two in step.
 fn blob_name(id: &BlobId) -> String {
     format!("{}-{}", hex::encode(id.hash), id.size)
 }
@@ -380,8 +395,8 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// A source file that changes during the upload fails the put and takes the upload
-    /// back, instead of leaving other contents under the id.
+    /// A source file that changes during the upload fails the put. The upload is left
+    /// alone: the name may by now hold another device's good copy.
     #[tokio::test]
     async fn source_changed_during_put_fails() {
         let root = temp_root("source-changed");
@@ -390,13 +405,12 @@ mod tests {
         let remote = Arc::new(ChangingSrcRemote::default());
         let store = BlobStore::new(remote.clone());
 
-        let res = store.put(&src).await;
-        assert!(matches!(res, Err(BlobError::SourceChanged)));
+        let Err(BlobError::SourceChanged(id)) = store.put(&src).await else {
+            panic!("expected SourceChanged");
+        };
         let name = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad-3";
-        assert_eq!(
-            *remote.calls.lock().unwrap(),
-            [format!("put {name}"), format!("delete {name}")]
-        );
+        assert_eq!(blob_name(&id), name);
+        assert_eq!(*remote.calls.lock().unwrap(), [format!("put {name}")]);
         let _ = fs::remove_dir_all(&root);
     }
 

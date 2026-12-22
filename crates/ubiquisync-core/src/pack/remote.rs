@@ -23,15 +23,33 @@ pub trait FileRemote: BlobRemote {
 }
 
 /// Immutable files stored by opaque name. A blob remote need not be a [`FileRemote`].
+///
+/// Callers go through [`BlobStore`](crate::blob::BlobStore), which picks the names and
+/// checks what comes back. What an implementation can rely on and must provide:
+///
+/// - **Names** are at most 85 bytes of lowercase hex digits, decimal digits and `-`. One
+///   name only ever stands for one sequence of bytes.
+/// - **Several devices** call the same remote at once. Two uploads of one name must leave
+///   exactly one blob under it; where the store allows two files of the same name, the
+///   implementation has to prevent or resolve that itself.
+/// - **Dropped futures**: a call may be abandoned at any await point. It may stop there or
+///   finish in the background, but must never leave a partial blob under `name`.
+/// - **Errors**: [`FileRemoteError::Other`] for anything that may work on a retry (offline,
+///   timeouts, rate limits), [`FileRemoteError::Fatal`] for what will not.
 #[async_trait]
 pub trait BlobRemote: Send + Sync {
-    /// Upload the file at `src` as `name`. Appears complete or not at all.
-    /// Writing a name that already exists is a no-op.
+    /// Upload the file at `src` as `name`. The blob appears under `name` complete or not at
+    /// all. If `name` already exists this is a no-op, or replaces it with the same bytes.
     async fn put_blob(&self, name: &str, src: &Path) -> Result<(), FileRemoteError>;
-    /// Download `name` to `dst`, which appears complete or not at all. `Ok(false)` if the
-    /// remote does not have it.
+    /// Download `name` to the file `dst`, replacing it if it exists. `Ok(false)` if the
+    /// remote does not have `name`. The directory of `dst` exists. `dst` need not appear
+    /// atomically: the caller treats it as scratch until this returns `Ok(true)`, and
+    /// removes it otherwise.
     async fn get_blob(&self, name: &str, dst: &Path) -> Result<bool, FileRemoteError>;
-    /// Size in bytes if present, `None` if not.
+    /// The exact length in bytes of the blob's contents if present, `None` if not. It
+    /// must equal the length of the file that was uploaded: a blob whose size differs is
+    /// taken for damaged and uploaded again. A store that does not report sizes has to
+    /// record them itself.
     async fn stat_blob(&self, name: &str) -> Result<Option<u64>, FileRemoteError>;
     /// Deleting a name that does not exist is not an error.
     async fn delete_blob(&self, name: &str) -> Result<(), FileRemoteError>;
