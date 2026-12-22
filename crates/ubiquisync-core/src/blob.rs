@@ -183,11 +183,22 @@ pub(crate) fn temp_path(dst: &Path) -> PathBuf {
     dst.with_added_extension(format!("temp-{}", hex::encode(rand)))
 }
 
-/// Runs file work that can take long (hashing or copying a large file) on its own thread,
-/// so it does not hold up the async runtime. Works under any runtime.
+/// Runs file work that can take long (hashing or copying a large file) off the async
+/// runtime's own threads, so it does not hold the runtime up.
+///
+/// With the `tokio` feature, and when called inside a tokio runtime, the work goes to
+/// tokio's blocking pool. Otherwise it gets a thread of its own, which works under any
+/// runtime.
 pub(crate) async fn run_blocking<T: Send + 'static>(
     f: impl FnOnce() -> io::Result<T> + Send + 'static,
 ) -> io::Result<T> {
+    #[cfg(feature = "tokio")]
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        return match runtime.spawn_blocking(f).await {
+            Ok(res) => res,
+            Err(e) => Err(io::Error::other(e)),
+        };
+    }
     let (tx, rx) = oneshot::channel();
     thread::Builder::new()
         .name("ubiquisync-blob".into())
@@ -321,6 +332,26 @@ mod tests {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad-3"
         );
         assert!(BlobId::of_file(&root.join("missing")).await.is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Outside a tokio runtime the file work still runs, on a thread of its own.
+    #[test]
+    fn works_without_a_tokio_runtime() {
+        let root = temp_root("no-runtime");
+        let src = root.join("src");
+        fs::write(&src, b"abc").unwrap();
+        let remote: Arc<dyn FileRemote> = futures::executor::block_on(
+            StdFsRemoteProvider.init(root.join("remote").to_str().unwrap()),
+        )
+        .unwrap()
+        .into();
+        let store = BlobStore::new(remote);
+
+        let id = futures::executor::block_on(store.put(&src)).unwrap();
+        let dst = root.join("dst");
+        assert!(futures::executor::block_on(store.fetch(&id, &dst)).unwrap());
+        assert_eq!(fs::read(&dst).unwrap(), b"abc");
         let _ = fs::remove_dir_all(&root);
     }
 

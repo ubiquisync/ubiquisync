@@ -7,7 +7,10 @@ license.workspace = true
 repository.workspace = true
 
 [features]
+default = ["tokio"]
 proptest = ["dep:proptest", "dep:test-strategy"]
+# Run long file work on tokio's blocking pool when called inside a tokio runtime.
+tokio = ["dep:tokio"]
 
 [dependencies]
 async-trait = { workspace = true }
@@ -35,6 +38,7 @@ crypto-common = { workspace = true }
 hex = { workspace = true }
 itertools = { workspace = true }
 
+tokio = { workspace = true, optional = true }
 proptest = { workspace = true, optional = true }
 test-strategy = { workspace = true, optional = true }
 
