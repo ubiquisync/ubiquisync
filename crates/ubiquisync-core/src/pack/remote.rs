@@ -7,7 +7,11 @@ use std::{
 use async_trait::async_trait;
 use thiserror::Error;
 
-use crate::{hlc::WallTime, pack::BLOBS_DIR};
+use crate::{
+    blob::{run_blocking, temp_path},
+    hlc::WallTime,
+    pack::BLOBS_DIR,
+};
 
 /// Every file remote also stores blobs (see [`BlobRemote`]).
 #[async_trait]
@@ -165,27 +169,30 @@ impl FileRemote for StdFsRemote {
 #[async_trait]
 impl BlobRemote for StdFsRemote {
     async fn put_blob(&self, name: &str, src: &Path) -> Result<(), FileRemoteError> {
-        let path = self.blob_path(name);
-        if path.is_file() {
-            return Ok(());
-        }
-        copy_then_rename(&mut fs::File::open(src)?, &path)?;
+        let (path, src) = (self.blob_path(name), src.to_path_buf());
+        run_blocking(move || {
+            if path.is_file() {
+                return Ok(());
+            }
+            copy_then_rename(&mut fs::File::open(src)?, &path)
+        })
+        .await?;
         Ok(())
     }
 
     async fn get_blob(&self, name: &str, dst: &Path) -> Result<bool, FileRemoteError> {
-        let mut src = match fs::File::open(self.blob_path(name)) {
-            Ok(f) => f,
-            Err(e) => {
-                if e.kind() == ErrorKind::NotFound {
-                    return Ok(false);
-                } else {
-                    return Err(e.into());
-                }
-            }
-        };
-        copy_then_rename(&mut src, dst)?;
-        Ok(true)
+        let (path, dst) = (self.blob_path(name), dst.to_path_buf());
+        let found = run_blocking(move || {
+            let mut src = match fs::File::open(path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+                Err(e) => return Err(e),
+            };
+            copy_then_rename(&mut src, &dst)?;
+            Ok(true)
+        })
+        .await?;
+        Ok(found)
     }
 
     async fn stat_blob(&self, name: &str) -> Result<Option<u64>, FileRemoteError> {
@@ -213,13 +220,12 @@ impl StdFsRemote {
 }
 
 /// Streams `src` into a temp file beside `dst`, then renames it into place, so `dst` is
-/// never seen half written. The temp file has a longer name than `dst`, so a lookup of
-/// `dst` by name never finds it.
+/// never seen half written.
 fn copy_then_rename(src: &mut fs::File, dst: &Path) -> io::Result<()> {
     if let Some(dir) = dst.parent() {
         fs::create_dir_all(dir)?;
     }
-    let temp_name = dst.with_added_extension(format!("temp-{:x}", WallTime::now().as_millis()));
+    let temp_name = temp_path(dst);
     let res = (|| {
         let mut f = fs::File::create(&temp_name)?;
         io::copy(src, &mut f)?;

@@ -4,16 +4,17 @@
 use std::{
     fs,
     io::{self, Read},
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
+    thread,
 };
 
+use futures_channel::oneshot;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::{
     crypto::Hash256,
-    hlc::WallTime,
     pack::{BlobRemote, FileRemoteError},
 };
 
@@ -27,6 +28,13 @@ pub struct BlobId {
 impl BlobId {
     /// The length of [`to_bytes`](Self::to_bytes).
     pub const BYTES: usize = 40;
+
+    /// The id of the file at `path`, without touching any remote. An app can record this
+    /// while offline and [`put`](BlobStore::put) the file later; `put` returns the same id.
+    pub async fn of_file(path: &Path) -> io::Result<Self> {
+        let path = path.to_path_buf();
+        run_blocking(move || hash_file(&path)).await
+    }
 
     /// The 32 hash bytes followed by the size as 8 little-endian bytes.
     pub fn to_bytes(&self) -> [u8; Self::BYTES] {
@@ -57,6 +65,8 @@ pub enum BlobError {
     Remote(#[from] FileRemoteError),
     #[error("blob contents don't match its id")]
     HashMismatch,
+    #[error("the source file changed while it was being uploaded")]
+    SourceChanged,
     #[error("io error: {0}")]
     Io(#[from] io::Error),
 }
@@ -66,9 +76,16 @@ impl BlobStore {
         Self { remote }
     }
 
-    /// Upload the file at `src`. Uploading contents the remote already has is a no-op.
+    /// Upload the file at `src`. A no-op if the remote already has a file of this id's name
+    /// and size; its contents are not checked, so to replace a blob that
+    /// [`fetch`](Self::fetch) rejected with [`BlobError::HashMismatch`],
+    /// [`delete`](Self::delete) it first.
+    ///
+    /// `src` must not change during the call. A change in its size or modified time is
+    /// caught: the upload is deleted and the call fails with [`BlobError::SourceChanged`].
     pub async fn put(&self, src: &Path) -> Result<BlobId, BlobError> {
-        let id = hash_file(src)?;
+        let before = file_stamp(src)?;
+        let id = BlobId::of_file(src).await?;
         let name = blob_name(&id);
         match self.remote.stat_blob(&name).await? {
             Some(size) if size == id.size => return Ok(id),
@@ -77,14 +94,23 @@ impl BlobStore {
             None => {}
         }
         self.remote.put_blob(&name, src).await?;
+        if file_stamp(src)? != before {
+            // what was uploaded may not be what was hashed
+            self.remote.delete_blob(&name).await?;
+            return Err(BlobError::SourceChanged);
+        }
         Ok(id)
     }
 
     /// Download to `dst`, verifying the contents match `id`. `Ok(false)` if the remote
-    /// does not have it. `dst` appears complete and verified or not at all.
+    /// does not have it. `dst` appears complete and verified or not at all. Missing parent
+    /// directories of `dst` are created.
     pub async fn fetch(&self, id: &BlobId, dst: &Path) -> Result<bool, BlobError> {
+        if let Some(dir) = dst.parent() {
+            fs::create_dir_all(dir)?;
+        }
         // the download lands beside `dst` and only moves there once it has been checked
-        let temp = dst.with_added_extension(format!("temp-{:x}", WallTime::now().as_millis()));
+        let temp = temp_path(dst);
         let res = self.fetch_via(id, &temp, dst).await;
         if !matches!(res, Ok(true)) {
             let _ = fs::remove_file(&temp);
@@ -96,7 +122,7 @@ impl BlobStore {
         if !self.remote.get_blob(&blob_name(id), temp).await? {
             return Ok(false);
         }
-        if hash_file(temp)? != *id {
+        if BlobId::of_file(temp).await? != *id {
             return Err(BlobError::HashMismatch);
         }
         fs::rename(temp, dst)?;
@@ -142,11 +168,43 @@ fn blob_name(id: &BlobId) -> String {
     format!("{}-{}", hex::encode(id.hash), id.size)
 }
 
+/// What [`BlobStore::put`] compares to tell whether its source file changed under it.
+fn file_stamp(path: &Path) -> io::Result<(u64, Option<std::time::SystemTime>)> {
+    let meta = fs::metadata(path)?;
+    Ok((meta.len(), meta.modified().ok()))
+}
+
+/// A name beside `dst` for a file on its way to becoming `dst`. Random, so two transfers
+/// to the same `dst` never share one. Longer than `dst`, so a lookup of `dst` by name
+/// never finds it.
+pub(crate) fn temp_path(dst: &Path) -> PathBuf {
+    let mut rand = [0; 8];
+    getrandom::fill(&mut rand).expect("random number");
+    dst.with_added_extension(format!("temp-{}", hex::encode(rand)))
+}
+
+/// Runs file work that can take long (hashing or copying a large file) on its own thread,
+/// so it does not hold up the async runtime. Works under any runtime.
+pub(crate) async fn run_blocking<T: Send + 'static>(
+    f: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    let (tx, rx) = oneshot::channel();
+    thread::Builder::new()
+        .name("ubiquisync-blob".into())
+        .spawn(move || {
+            let _ = tx.send(f());
+        })?;
+    // the sender is only dropped unsent if `f` panicked
+    rx.await
+        .unwrap_or_else(|_| Err(io::Error::other("blob file task panicked")))
+}
+
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::sync::Mutex;
 
     use async_trait::async_trait;
+    use futures::future::join_all;
 
     use super::*;
     use crate::pack::{FileRemote, FileRemoteProvider, StdFsRemoteProvider};
@@ -251,6 +309,66 @@ mod tests {
         assert_eq!(BlobId::from_bytes(&[]), None);
     }
 
+    #[tokio::test]
+    async fn id_of_file_needs_no_remote() {
+        let root = temp_root("of-file");
+        let src = root.join("src");
+        fs::write(&src, b"abc").unwrap();
+
+        let id = BlobId::of_file(&src).await.unwrap();
+        assert_eq!(
+            blob_name(&id),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad-3"
+        );
+        assert!(BlobId::of_file(&root.join("missing")).await.is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Transfers of the same blob at the same moment don't trip over each other's temp
+    /// files.
+    #[tokio::test]
+    async fn concurrent_puts_and_fetches_all_succeed() {
+        let (root, store) = setup("concurrent").await;
+        let data: Vec<u8> = (0..1u32 << 20).map(|i| (i % 251) as u8).collect();
+        let src = root.join("src");
+        fs::write(&src, &data).unwrap();
+
+        let ids = join_all((0..8).map(|_| store.put(&src))).await;
+        let id = BlobId::of_file(&src).await.unwrap();
+        for res in ids {
+            assert_eq!(res.unwrap(), id);
+        }
+        assert_eq!(file_names(&root.join("remote/blobs")), [blob_name(&id)]);
+
+        let dst = root.join("out/dst");
+        for res in join_all((0..8).map(|_| store.fetch(&id, &dst))).await {
+            assert!(res.unwrap());
+        }
+        assert!(fs::read(&dst).unwrap() == data);
+        assert_eq!(file_names(&root.join("out")), ["dst"]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A source file that changes during the upload fails the put and takes the upload
+    /// back, instead of leaving other contents under the id.
+    #[tokio::test]
+    async fn source_changed_during_put_fails() {
+        let root = temp_root("source-changed");
+        let src = root.join("src");
+        fs::write(&src, b"abc").unwrap();
+        let remote = Arc::new(ChangingSrcRemote::default());
+        let store = BlobStore::new(remote.clone());
+
+        let res = store.put(&src).await;
+        assert!(matches!(res, Err(BlobError::SourceChanged)));
+        let name = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad-3";
+        assert_eq!(
+            *remote.calls.lock().unwrap(),
+            [format!("put {name}"), format!("delete {name}")]
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// A file of the wrong size under a blob's name is not that blob, and `put` replaces it.
     #[tokio::test]
     async fn wrong_size_file_is_replaced() {
@@ -353,6 +471,34 @@ mod tests {
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect()
+    }
+
+    /// A remote that has nothing, and whose uploads find the source file growing.
+    #[derive(Default)]
+    struct ChangingSrcRemote {
+        calls: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl BlobRemote for ChangingSrcRemote {
+        async fn put_blob(&self, name: &str, src: &Path) -> Result<(), FileRemoteError> {
+            fs::write(src, b"abcd")?;
+            self.calls.lock().unwrap().push(format!("put {name}"));
+            Ok(())
+        }
+
+        async fn get_blob(&self, _name: &str, _dst: &Path) -> Result<bool, FileRemoteError> {
+            unimplemented!()
+        }
+
+        async fn stat_blob(&self, _name: &str) -> Result<Option<u64>, FileRemoteError> {
+            Ok(None)
+        }
+
+        async fn delete_blob(&self, name: &str) -> Result<(), FileRemoteError> {
+            self.calls.lock().unwrap().push(format!("delete {name}"));
+            Ok(())
+        }
     }
 
     /// A remote whose blob downloads write half a file and then fail.
