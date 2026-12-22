@@ -126,6 +126,40 @@ async fn synced_entries_keep_their_entry_ids() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Blobs live in the same remote folder as the packs, and neither gets in the other's way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn blobs_share_a_remote_with_packs() {
+    let root = temp_root("blobs");
+    let (writer, reader) = (Peer::new(&root, 1, TICK), Peer::new(&root, 2, TICK));
+    let (writer_replica, reader_replica) = (writer.open().await, reader.open().await);
+    let remote_dir = writer.remote_dir.to_str().unwrap();
+    let writer_remote = writer_replica.add_remote(FOLDER, remote_dir).await.unwrap();
+    let reader_remote = reader_replica.add_remote(FOLDER, remote_dir).await.unwrap();
+    assert!(writer_replica.blob_store(writer_remote + 1).await.is_none());
+
+    let src = root.join("blob-src");
+    std::fs::write(&src, b"an attachment").unwrap();
+    let writer_blobs = writer_replica.blob_store(writer_remote).await.unwrap();
+    let id = writer_blobs.put(&src).await.unwrap();
+    assert!(writer.remote_dir.join("blobs").is_dir());
+
+    for keys in [0..3, 3..5] {
+        write(&writer_replica, keys).await;
+        wait_until_synced(&reader_replica, &writer_replica).await;
+    }
+    wait_until_committed(&reader_replica, &writer_replica).await;
+    assert_eq!(rows(&reader_replica).await.len(), 5);
+
+    let dst = root.join("blob-dst");
+    let reader_blobs = reader_replica.blob_store(reader_remote).await.unwrap();
+    assert!(reader_blobs.fetch(&id, &dst).await.unwrap());
+    assert_eq!(std::fs::read(&dst).unwrap(), b"an attachment");
+
+    writer_replica.shutdown().await;
+    reader_replica.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// The clock moves when an op is first tried, so an op that only commits on a retry still has
 /// to save it, or a restart would bring back a clock behind an op that was applied.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

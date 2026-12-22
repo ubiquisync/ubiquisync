@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use thiserror::Error;
 
 use crate::{
@@ -5,14 +7,14 @@ use crate::{
     ids::PeerId,
     init::{InitDecodeError, InitEntry},
     pack::{
-        FileRemote, FileRemoteError, FileType, HEADER_EXT, PackData, PackFileDescriptor,
-        PackFileId, PackHeaderDecodeError, SignedPackHeader, Topic,
+        BlobRemote, FileRemote, FileRemoteError, FileType, HEADER_EXT, PackData,
+        PackFileDescriptor, PackFileId, PackHeaderDecodeError, SignedPackHeader, Topic,
     },
 };
 
 pub struct PackStore {
     self_id: PeerId,
-    remote: Box<dyn FileRemote>,
+    remote: Arc<dyn FileRemote>,
 }
 
 #[derive(Error, Debug)]
@@ -29,11 +31,24 @@ pub enum PackStoreError {
     InvalidAuthor,
 }
 
+// The top level of a remote holds `peers/`, the topic directories (which all start with
+// `_`) and `blobs/`. Pack code only touches the first two.
 const PEERS_DIR: &str = "peers";
+/// Reserved for blobs (see [`BlobStore`](crate::blob::BlobStore)); packs never read or
+/// write here.
+pub const BLOBS_DIR: &str = "blobs";
 
 impl PackStore {
     pub fn new(self_id: PeerId, remote: Box<dyn FileRemote>) -> Self {
-        Self { self_id, remote }
+        Self {
+            self_id,
+            remote: remote.into(),
+        }
+    }
+
+    /// The blob side of the remote this store reads and writes.
+    pub fn blob_remote(&self) -> Arc<dyn BlobRemote> {
+        self.remote.clone()
     }
 
     pub async fn list_peer_inits(&self) -> Result<Vec<PeerId>, PackStoreError> {

@@ -5,6 +5,7 @@ use sea_query::{Expr, ExprTrait, Func, IntoIden, OnConflict, Query};
 use thiserror::Error;
 use tokio::time;
 use ubiquisync_core::{
+    blob::BlobStore,
     hlc::WallTime,
     log::segment::SegmentEncodeError,
     pack::{PackFileDescriptor, PackStore, PackStoreError, Topic},
@@ -50,6 +51,14 @@ impl<R: Reducer> Replica<R> {
         let mut remotes_guard = self.inner.pack_remotes.lock().await;
         remotes_guard.insert(id, Arc::new(store));
         Ok(id)
+    }
+
+    /// The blob store of an attached remote, by the id `add_remote` returned. `None` if no
+    /// such remote is attached.
+    pub async fn blob_store(&self, remote_id: i64) -> Option<BlobStore> {
+        let remotes_guard = self.inner.pack_remotes.lock().await;
+        let store = remotes_guard.get(&remote_id)?;
+        Some(BlobStore::new(store.blob_remote()))
     }
 
     // TODO add remove_remote fn

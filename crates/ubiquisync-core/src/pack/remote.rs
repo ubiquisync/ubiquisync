@@ -1,20 +1,36 @@
 use std::{
     fs,
-    io::{ErrorKind, Write},
-    path::PathBuf,
+    io::{self, ErrorKind, Write},
+    path::{Path, PathBuf},
 };
 
 use async_trait::async_trait;
 use thiserror::Error;
 
-use crate::hlc::WallTime;
+use crate::{hlc::WallTime, pack::BLOBS_DIR};
 
+/// Every file remote also stores blobs (see [`BlobRemote`]).
 #[async_trait]
-pub trait FileRemote: Send + Sync {
+pub trait FileRemote: BlobRemote {
     async fn list(&self, dir: &str) -> Result<Vec<DirEntry>, FileRemoteError>;
     async fn read(&self, path: &str) -> Result<Option<Vec<u8>>, FileRemoteError>;
     async fn write(&self, path: &str, data: &[u8]) -> Result<(), FileRemoteError>;
     async fn delete(&self, path: &str) -> Result<(), FileRemoteError>;
+}
+
+/// Immutable files stored by opaque name. A blob remote need not be a [`FileRemote`].
+#[async_trait]
+pub trait BlobRemote: Send + Sync {
+    /// Upload the file at `src` as `name`. Appears complete or not at all.
+    /// Writing a name that already exists is a no-op.
+    async fn put_blob(&self, name: &str, src: &Path) -> Result<(), FileRemoteError>;
+    /// Download `name` to `dst`, which appears complete or not at all. `Ok(false)` if the
+    /// remote does not have it.
+    async fn get_blob(&self, name: &str, dst: &Path) -> Result<bool, FileRemoteError>;
+    /// Size in bytes if present, `None` if not.
+    async fn stat_blob(&self, name: &str) -> Result<Option<u64>, FileRemoteError>;
+    /// Deleting a name that does not exist is not an error.
+    async fn delete_blob(&self, name: &str) -> Result<(), FileRemoteError>;
 }
 
 #[async_trait]
@@ -144,4 +160,74 @@ impl FileRemote for StdFsRemote {
             }
         }
     }
+}
+
+#[async_trait]
+impl BlobRemote for StdFsRemote {
+    async fn put_blob(&self, name: &str, src: &Path) -> Result<(), FileRemoteError> {
+        let path = self.blob_path(name);
+        if path.is_file() {
+            return Ok(());
+        }
+        copy_then_rename(&mut fs::File::open(src)?, &path)?;
+        Ok(())
+    }
+
+    async fn get_blob(&self, name: &str, dst: &Path) -> Result<bool, FileRemoteError> {
+        let mut src = match fs::File::open(self.blob_path(name)) {
+            Ok(f) => f,
+            Err(e) => {
+                if e.kind() == ErrorKind::NotFound {
+                    return Ok(false);
+                } else {
+                    return Err(e.into());
+                }
+            }
+        };
+        copy_then_rename(&mut src, dst)?;
+        Ok(true)
+    }
+
+    async fn stat_blob(&self, name: &str) -> Result<Option<u64>, FileRemoteError> {
+        match fs::metadata(self.blob_path(name)) {
+            Ok(meta) => Ok(meta.is_file().then_some(meta.len())),
+            Err(e) => {
+                if e.kind() == ErrorKind::NotFound {
+                    Ok(None)
+                } else {
+                    Err(e.into())
+                }
+            }
+        }
+    }
+
+    async fn delete_blob(&self, name: &str) -> Result<(), FileRemoteError> {
+        self.delete(&format!("{BLOBS_DIR}/{name}")).await
+    }
+}
+
+impl StdFsRemote {
+    fn blob_path(&self, name: &str) -> PathBuf {
+        self.root.join(BLOBS_DIR).join(name)
+    }
+}
+
+/// Streams `src` into a temp file beside `dst`, then renames it into place, so `dst` is
+/// never seen half written. The temp file has a longer name than `dst`, so a lookup of
+/// `dst` by name never finds it.
+fn copy_then_rename(src: &mut fs::File, dst: &Path) -> io::Result<()> {
+    if let Some(dir) = dst.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let temp_name = dst.with_added_extension(format!("temp-{:x}", WallTime::now().as_millis()));
+    let res = (|| {
+        let mut f = fs::File::create(&temp_name)?;
+        io::copy(src, &mut f)?;
+        f.sync_all()?;
+        fs::rename(&temp_name, dst)
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&temp_name);
+    }
+    res
 }
