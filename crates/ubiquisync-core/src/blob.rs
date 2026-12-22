@@ -17,9 +17,35 @@ use crate::{
     pack::{BlobRemote, FileRemoteError},
 };
 
-/// The hash of a blob's contents.
+/// Identifies a blob by its contents: their plain SHA-256 and their length in bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct BlobId(pub Hash256);
+pub struct BlobId {
+    pub hash: Hash256,
+    pub size: u64,
+}
+
+impl BlobId {
+    /// The length of [`to_bytes`](Self::to_bytes).
+    pub const BYTES: usize = 40;
+
+    /// The 32 hash bytes followed by the size as 8 little-endian bytes.
+    pub fn to_bytes(&self) -> [u8; Self::BYTES] {
+        let mut out = [0; Self::BYTES];
+        out[..32].copy_from_slice(&self.hash);
+        out[32..].copy_from_slice(&self.size.to_le_bytes());
+        out
+    }
+
+    /// The inverse of [`to_bytes`](Self::to_bytes). `None` unless `bytes` is exactly
+    /// [`BYTES`](Self::BYTES) long.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let (hash, size) = bytes.split_first_chunk::<32>()?;
+        Some(Self {
+            hash: *hash,
+            size: u64::from_le_bytes(size.try_into().ok()?),
+        })
+    }
+}
 
 pub struct BlobStore {
     remote: Arc<dyn BlobRemote>,
@@ -43,11 +69,18 @@ impl BlobStore {
     /// Upload the file at `src`. Uploading contents the remote already has is a no-op.
     pub async fn put(&self, src: &Path) -> Result<BlobId, BlobError> {
         let id = hash_file(src)?;
-        self.remote.put_blob(&blob_name(&id), src).await?;
+        let name = blob_name(&id);
+        match self.remote.stat_blob(&name).await? {
+            Some(size) if size == id.size => return Ok(id),
+            // a file of the wrong size under this name is not this blob
+            Some(_) => self.remote.delete_blob(&name).await?,
+            None => {}
+        }
+        self.remote.put_blob(&name, src).await?;
         Ok(id)
     }
 
-    /// Download to `dst`, verifying the contents hash to `id`. `Ok(false)` if the remote
+    /// Download to `dst`, verifying the contents match `id`. `Ok(false)` if the remote
     /// does not have it. `dst` appears complete and verified or not at all.
     pub async fn fetch(&self, id: &BlobId, dst: &Path) -> Result<bool, BlobError> {
         // the download lands beside `dst` and only moves there once it has been checked
@@ -70,8 +103,10 @@ impl BlobStore {
         Ok(true)
     }
 
+    /// Whether the remote has a file of the right name and size. The contents are only
+    /// checked by [`fetch`](Self::fetch).
     pub async fn exists(&self, id: &BlobId) -> Result<bool, BlobError> {
-        Ok(self.remote.stat_blob(&blob_name(id)).await?.is_some())
+        Ok(self.remote.stat_blob(&blob_name(id)).await? == Some(id.size))
     }
 
     /// Deleting a blob the remote does not have is not an error.
@@ -81,26 +116,30 @@ impl BlobStore {
     }
 }
 
-/// The id of a file: the plain SHA-256 of its contents, read in chunks. The algorithm is
-/// chosen here and nowhere else.
+/// The id of a file, read in chunks. The hash algorithm is chosen here and nowhere else.
 fn hash_file(path: &Path) -> io::Result<BlobId> {
     let mut file = fs::File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0; 64 * 1024];
+    let mut size = 0;
     loop {
         let n = file.read(&mut buf)?;
         if n == 0 {
             break;
         }
         hasher.update(&buf[..n]);
+        size += n as u64;
     }
-    Ok(BlobId(hasher.finalize().into()))
+    Ok(BlobId {
+        hash: hasher.finalize().into(),
+        size,
+    })
 }
 
-/// The name of a blob in the remote: its id as 64 lowercase hex characters. This is where
-/// naming will change when blob encryption is added.
+/// The name of a blob in the remote: its hash as 64 lowercase hex characters, `-`, and its
+/// size in decimal. This is where naming will change when blob encryption is added.
 fn blob_name(id: &BlobId) -> String {
-    hex::encode(id.0)
+    format!("{}-{}", hex::encode(id.hash), id.size)
 }
 
 #[cfg(test)]
@@ -119,11 +158,9 @@ mod tests {
         fs::write(&src, b"abc").unwrap();
 
         let id = store.put(&src).await.unwrap();
-        assert_eq!(
-            hex::encode(id.0),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-        assert!(root.join("remote/blobs").join(hex::encode(id.0)).is_file());
+        let name = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad-3";
+        assert_eq!(blob_name(&id), name);
+        assert!(root.join("remote/blobs").join(name).is_file());
         assert!(store.exists(&id).await.unwrap());
 
         // the same contents again, from another file
@@ -143,7 +180,7 @@ mod tests {
     #[tokio::test]
     async fn missing_blob() {
         let (root, store) = setup("missing").await;
-        let id = BlobId([7; 32]);
+        let id = MISSING;
         let dst = root.join("dst");
 
         assert!(!store.exists(&id).await.unwrap());
@@ -173,7 +210,8 @@ mod tests {
         let src = root.join("src");
         fs::write(&src, b"abc").unwrap();
         let id = store.put(&src).await.unwrap();
-        fs::write(root.join("remote/blobs").join(hex::encode(id.0)), b"abd").unwrap();
+        fs::write(root.join("remote/blobs").join(blob_name(&id)), b"abd").unwrap();
+        assert!(store.exists(&id).await.unwrap());
 
         fs::create_dir_all(root.join("out")).unwrap();
         let res = store.fetch(&id, &root.join("out/dst")).await;
@@ -190,10 +228,47 @@ mod tests {
         fs::write(&src, &data).unwrap();
 
         let id = store.put(&src).await.unwrap();
-        assert_eq!(id.0, <[u8; 32]>::from(Sha256::digest(&data)));
+        assert_eq!(id.hash, <[u8; 32]>::from(Sha256::digest(&data)));
+        assert_eq!(id.size, data.len() as u64);
         let dst = root.join("dst");
         assert!(store.fetch(&id, &dst).await.unwrap());
         assert!(fs::read(&dst).unwrap() == data);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn id_bytes_round_trip() {
+        let id = BlobId {
+            hash: [7; 32],
+            size: 0x0102_0304_0506,
+        };
+        let bytes = id.to_bytes();
+        assert_eq!(bytes[..32], [7; 32]);
+        assert_eq!(bytes[32..], [6, 5, 4, 3, 2, 1, 0, 0]);
+        assert_eq!(BlobId::from_bytes(&bytes), Some(id));
+        assert_eq!(BlobId::from_bytes(&bytes[..39]), None);
+        assert_eq!(BlobId::from_bytes(&[bytes.as_slice(), &[0]].concat()), None);
+        assert_eq!(BlobId::from_bytes(&[]), None);
+    }
+
+    /// A file of the wrong size under a blob's name is not that blob, and `put` replaces it.
+    #[tokio::test]
+    async fn wrong_size_file_is_replaced() {
+        let (root, store) = setup("wrong-size").await;
+        let src = root.join("src");
+        fs::write(&src, b"abc").unwrap();
+        let id = hash_file(&src).unwrap();
+        let blobs = root.join("remote/blobs");
+        fs::create_dir_all(&blobs).unwrap();
+        fs::write(blobs.join(blob_name(&id)), b"ab").unwrap();
+
+        assert!(!store.exists(&id).await.unwrap());
+        let res = store.fetch(&id, &root.join("dst")).await;
+        assert!(matches!(res, Err(BlobError::HashMismatch)));
+        assert_eq!(store.put(&src).await.unwrap(), id);
+        assert!(store.exists(&id).await.unwrap());
+        assert!(store.fetch(&id, &root.join("dst")).await.unwrap());
+        assert_eq!(fs::read(root.join("dst")).unwrap(), b"abc");
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -245,11 +320,16 @@ mod tests {
         let root = temp_root("interrupted");
         let store = BlobStore::new(Arc::new(HalfGetRemote));
 
-        let res = store.fetch(&BlobId([7; 32]), &root.join("dst")).await;
+        let res = store.fetch(&MISSING, &root.join("dst")).await;
         assert!(matches!(res, Err(BlobError::Remote(_))));
         assert_eq!(file_names(&root), [] as [&str; 0]);
         let _ = fs::remove_dir_all(&root);
     }
+
+    const MISSING: BlobId = BlobId {
+        hash: [7; 32],
+        size: 3,
+    };
 
     async fn setup(name: &str) -> (PathBuf, BlobStore) {
         let root = temp_root(name);
