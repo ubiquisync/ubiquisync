@@ -5,6 +5,7 @@ use sea_query::{Expr, ExprTrait, Func, IntoIden, OnConflict, Query};
 use thiserror::Error;
 use tokio::time;
 use ubiquisync_core::{
+    blob::BlobStore,
     hlc::WallTime,
     log::segment::SegmentEncodeError,
     pack::{PackFileDescriptor, PackStore, PackStoreError, Topic},
@@ -34,6 +35,10 @@ use crate::{
 };
 
 impl<R: Reducer> Replica<R> {
+    /// Attaches a remote and returns its id. The remote is remembered and attached again
+    /// under the same id each time the replica is opened, so call this once per remote and
+    /// keep the id: calling it again for the same remote attaches it a second time, and
+    /// there is not yet a way to list attached remotes.
     pub async fn add_remote(
         &self,
         provider: &str,
@@ -50,6 +55,15 @@ impl<R: Reducer> Replica<R> {
         let mut remotes_guard = self.inner.pack_remotes.lock().await;
         remotes_guard.insert(id, Arc::new(store));
         Ok(id)
+    }
+
+    /// The blob store of an attached remote, by the id [`add_remote`](Self::add_remote)
+    /// returned, which stays the same when the replica is reopened. `None` if no such
+    /// remote is attached.
+    pub async fn blob_store(&self, remote_id: i64) -> Option<BlobStore> {
+        let remotes_guard = self.inner.pack_remotes.lock().await;
+        let store = remotes_guard.get(&remote_id)?;
+        Some(BlobStore::new(store.blob_remote()))
     }
 
     // TODO add remove_remote fn

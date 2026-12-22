@@ -10,7 +10,7 @@
 
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -24,7 +24,9 @@ use ubiquisync_core::{
     crypto::credentials::software::SoftwareCredentials,
     event::event_bus,
     ids::{AppId, ContainerId},
-    pack::{DirEntry, FileRemote, FileRemoteError, FileRemoteProvider, StdFsRemoteProvider},
+    pack::{
+        BlobRemote, DirEntry, FileRemote, FileRemoteError, FileRemoteProvider, StdFsRemoteProvider,
+    },
 };
 use ubiquisync_sql::{
     Exec, SqlQueryStore,
@@ -648,6 +650,29 @@ impl FileRemote for FaultyRemote {
         self.faults.calls[self.peer].fetch_add(1, Ordering::Relaxed);
         self.faults.maybe_error("delete", path)?;
         self.inner.delete(path).await
+    }
+}
+
+#[async_trait]
+impl BlobRemote for FaultyRemote {
+    async fn put_blob(&self, name: &str, src: &Path) -> Result<(), FileRemoteError> {
+        self.faults.maybe_error("blob put", name)?;
+        self.inner.put_blob(name, src).await
+    }
+
+    async fn get_blob(&self, name: &str, dst: &Path) -> Result<bool, FileRemoteError> {
+        self.faults.maybe_error("blob get", name)?;
+        self.inner.get_blob(name, dst).await
+    }
+
+    async fn stat_blob(&self, name: &str) -> Result<Option<u64>, FileRemoteError> {
+        self.faults.maybe_error("blob stat", name)?;
+        self.inner.stat_blob(name).await
+    }
+
+    async fn delete_blob(&self, name: &str) -> Result<(), FileRemoteError> {
+        self.faults.maybe_error("blob delete", name)?;
+        self.inner.delete_blob(name).await
     }
 }
 
